@@ -1458,8 +1458,8 @@ static int check_partial_fdt(libxl__gc *gc, void *fdt, size_t size)
     return 0;
 }
 
-static int copy_properties(libxl__gc *gc, void *fdt, void *pfdt,
-                           int nodeoff)
+static int copy_properties(libxl__gc *gc, void *fdt, int destoff,
+                           void *pfdt, int nodeoff)
 {
     int propoff, nameoff, r;
     const struct fdt_property *prop;
@@ -1473,8 +1473,8 @@ static int copy_properties(libxl__gc *gc, void *fdt, void *pfdt,
         }
 
         nameoff = fdt32_to_cpu(prop->nameoff);
-        r = fdt_property(fdt, fdt_string(pfdt, nameoff),
-                         prop->data, fdt32_to_cpu(prop->len));
+        r = fdt_setprop(fdt, destoff, fdt_string(pfdt, nameoff),
+                        prop->data, fdt32_to_cpu(prop->len));
         if (r) return r;
     }
 
@@ -1483,31 +1483,40 @@ static int copy_properties(libxl__gc *gc, void *fdt, void *pfdt,
 }
 
 /* Copy a node from the partial device tree to the guest device tree */
-static int copy_node(libxl__gc *gc, void *fdt, void *pfdt,
-                     int nodeoff, int depth)
+static int copy_node(libxl__gc *gc, void *fdt, int parent,
+                     void *pfdt, int nodeoff)
 {
-    int r;
+    int dest, r, child, prev, last;
+    const char *name = fdt_get_name(pfdt, nodeoff, NULL);
 
-    r = fdt_begin_node(fdt, fdt_get_name(pfdt, nodeoff, NULL));
+    /* Reuse an existing node only if its full name matches */
+    dest = fdt_subnode_offset(fdt, parent, name);
+    if (dest >= 0 && strcmp(fdt_get_name(fdt, dest, NULL), name))
+        return -FDT_ERR_EXISTS;
+    if (dest == -FDT_ERR_NOTFOUND)
+        dest = fdt_add_subnode(fdt, parent, name);
+    if (dest < 0)
+        return dest;
+
+    r = copy_properties(gc, fdt, dest, pfdt, nodeoff);
     if (r) return r;
 
-    r = copy_properties(gc, fdt, pfdt, nodeoff);
-    if (r) return r;
+    /* fdt_add_subnode() inserts first, so copy in reverse to keep the order */
+    for (last = -FDT_ERR_NOTFOUND; ; last = prev) {
+        prev = -FDT_ERR_NOTFOUND;
+        for (child = fdt_first_subnode(pfdt, nodeoff);
+             child >= 0 && child != last;
+             child = fdt_next_subnode(pfdt, child))
+            prev = child;
 
-    for (nodeoff = fdt_first_subnode(pfdt, nodeoff);
-         nodeoff >= 0;
-         nodeoff = fdt_next_subnode(pfdt, nodeoff)) {
-        r = copy_node(gc, fdt, pfdt, nodeoff, depth + 1);
+        if (child < 0 && child != -FDT_ERR_NOTFOUND)
+            return child;
+        if (prev < 0)
+            return 0;
+
+        r = copy_node(gc, fdt, dest, pfdt, prev);
         if (r) return r;
     }
-
-    if (nodeoff != -FDT_ERR_NOTFOUND)
-        return nodeoff;
-
-    r = fdt_end_node(fdt);
-    if (r) return r;
-
-    return 0;
 }
 
 static int copy_node_by_path(libxl__gc *gc, const char *path,
@@ -1533,7 +1542,7 @@ static int copy_node_by_path(libxl__gc *gc, const char *path,
     if (strcmp(fdt_get_name(pfdt, nodeoff, NULL), name))
         return -FDT_ERR_NOTFOUND;
 
-    r = copy_node(gc, fdt, pfdt, nodeoff, 0);
+    r = copy_node(gc, fdt, 0, pfdt, nodeoff);
     if (r) return r;
 
     return 0;
@@ -1760,12 +1769,15 @@ next_resize:
         if (iommu_needed)
             FDT( make_xen_iommu_node(gc, fdt) );
 
-        if (pfdt)
-            FDT( copy_partial_fdt(gc, fdt, pfdt, info) );
-
         FDT( fdt_end_node(fdt) );
 
         FDT( fdt_finish(fdt) );
+
+        if (pfdt) {
+            FDT( fdt_open_into(fdt, fdt, fdt_size) );
+            FDT( copy_partial_fdt(gc, fdt, pfdt, info) );
+            FDT( fdt_pack(fdt) );
+        }
         break;
     }
 #undef FDT
